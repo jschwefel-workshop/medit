@@ -38,6 +38,30 @@ final class MarkdownHTMLRendererTests: XCTestCase {
         XCTAssertTrue(html("- a").contains("<li>"))
     }
 
+    func testTaskListItemRendersCheckboxAndTextInline() {
+        // A task item's text must sit inline with its checkbox. swift-markdown wraps the
+        // text in a Paragraph; if we emit that <p> verbatim it is display:block and the
+        // text drops to the line below the <input> (the reported render bug). The fix
+        // unwraps the leading paragraph so no <p> appears inside the task <li>.
+        let h = html("- [ ] todo")
+        XCTAssertTrue(h.contains("<li class=\"task\">"), "task item keeps its class")
+        XCTAssertTrue(h.contains("type=\"checkbox\""), "renders a checkbox input")
+        XCTAssertTrue(h.contains("disabled> todo"), "text is inline immediately after the input")
+        // The regression guard: NO block-level <p> inside a task item.
+        XCTAssertFalse(h.contains("<p>"), "task item text must not be wrapped in a block <p>")
+    }
+
+    func testTaskListCheckedStateAndInlineStyles() {
+        let h = html("- [x] Run **each** string")
+        XCTAssertTrue(h.contains("disabled checked>"), "checked box carries the checked attr")
+        XCTAssertTrue(h.contains("<strong>each</strong>"), "inline styling inside the item survives")
+        XCTAssertFalse(h.contains("<p>"), "still no block <p> in a styled task item")
+    }
+
+    func testUncheckedTaskBoxIsNotChecked() {
+        XCTAssertFalse(html("- [ ] todo").contains("checked"), "unchecked box has no checked attr")
+    }
+
     func testTable() {
         let h = html("| H1 | H2 |\n| --- | --- |\n| a | b |")
         XCTAssertTrue(h.contains("<table>"))

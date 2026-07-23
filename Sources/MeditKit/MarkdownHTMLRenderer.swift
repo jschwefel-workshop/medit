@@ -171,7 +171,23 @@ private struct HTMLVisitor: MarkupVisitor {
     mutating func visitListItem(_ item: ListItem) -> String {
         if let checkbox = item.checkbox {
             let checked = (checkbox == .checked) ? " checked" : ""
-            return "<li class=\"task\"><input type=\"checkbox\" disabled\(checked)> \(defaultVisit(item))</li>\n"
+            // swift-markdown wraps a list item's text in a Paragraph, so the naive
+            // `<input> <p>text</p>` puts a block-level <p> after the inline checkbox and
+            // the text drops to its own line. GitHub-style task items render tight: the
+            // leading paragraph's inline content sits directly beside the checkbox. Emit
+            // that content unwrapped; any further blocks (nested list, second paragraph)
+            // keep their normal block rendering below.
+            var body = ""
+            var isFirst = true
+            for child in item.children {
+                if isFirst, let paragraph = child as? Paragraph {
+                    body += defaultVisit(paragraph)   // inline content, no <p> wrapper
+                } else {
+                    body += visit(child)
+                }
+                isFirst = false
+            }
+            return "<li class=\"task\"><input type=\"checkbox\" disabled\(checked)> \(body)</li>\n"
         }
         return "<li>\(defaultVisit(item))</li>\n"
     }
