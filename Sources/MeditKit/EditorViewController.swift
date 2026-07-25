@@ -28,6 +28,10 @@ public final class EditorViewController: NSViewController {
     /// native instead of hand-built in TextKit.
     private var previewWebView: WKWebView?
     private var previewRefreshWorkItem: DispatchWorkItem?
+    /// Index of the active find match within the preview (0-based), so ⌘G/⇧⌘G can
+    /// step through matches and a re-render can re-light the same one. Reset to 0 when
+    /// the query changes.
+    private var previewFindIndex = 0
 
     // MARK: Text-size zoom
     //
@@ -563,6 +567,38 @@ public final class EditorViewController: NSViewController {
         let prefix = (currentText as NSString).substring(to: min(range.location, (currentText as NSString).length))
         let line = prefix.reduce(into: 1) { n, c in if c == "\n" { n += 1 } }
         scrollPreviewToSourceLine(line)
+    }
+
+    /// Highlight `query` in the rendered preview and scroll match `moveTo` (0-based,
+    /// wraps) into view. Runs the injected find engine, which lights every match
+    /// (`medit-find-all`) plus the active one (`medit-find-current`) via the CSS
+    /// Custom Highlight API — no DOM mutation. `completion` receives the match count.
+    /// No-op (count 0) when the preview isn't showing.
+    private func runPreviewFind(_ query: SearchQuery, moveTo index: Int,
+                               completion: ((Int) -> Void)? = nil) {
+        guard isShowingPreview, let wv = previewWebView else { completion?(0); return }
+        // JSON-encode the term so any character (quotes, backslashes, newlines) is a
+        // safe JS string literal — document/query content must never break out.
+        let termJSON = (try? String(data: JSONEncoder().encode(query.term), encoding: .utf8) ?? "\"\"") ?? "\"\""
+        let js = """
+        (function () {
+          var r = window.__meditFind ? window.__meditFind(\(termJSON), \(query.caseSensitive), \(query.isRegex), \(index)) : { count: 0, current: -1 };
+          return r.count + "," + r.current;
+        })();
+        """
+        wv.evaluateJavaScript(js) { [weak self] result, _ in
+            guard let self else { return }
+            let parts = (result as? String)?.split(separator: ",") ?? []
+            let count = parts.first.flatMap { Int($0) } ?? 0
+            if parts.count == 2, let cur = Int(parts[1]), cur >= 0 { self.previewFindIndex = cur }
+            completion?(count)
+        }
+    }
+
+    /// Remove all find highlights from the preview (e.g. when the find bar closes).
+    private func clearPreviewFind() {
+        guard let wv = previewWebView else { return }
+        wv.evaluateJavaScript("if (window.__meditClearFind) { window.__meditClearFind(); }")
     }
 
     /// Read the preview's current scroll fraction (0…1) asynchronously. Used to
@@ -1211,6 +1247,8 @@ public final class EditorViewController: NSViewController {
         barHeightConstraint?.isActive = true
         view.layoutSubtreeIfNeeded()
         view.window?.makeFirstResponder(textView)
+        // Drop any find highlights left in the preview.
+        clearPreviewFind()
     }
 
     // MARK: Reload banner
@@ -1237,6 +1275,19 @@ public final class EditorViewController: NSViewController {
     /// for `forward == false`). Returns whether a match was found.
     @discardableResult
     private func selectMatch(_ query: SearchQuery, forward: Bool) -> Bool {
+        // In the preview the editor is hidden and the user searches the RENDERED text,
+        // so stepping runs entirely against the DOM (highlight all + active + scroll)
+        // rather than the source text. Editor selection is left as-is; toggling back
+        // to the editor and pressing ⌘G re-syncs it there.
+        if isShowingPreview {
+            previewFindIndex += forward ? 1 : -1
+            runPreviewFind(query, moveTo: previewFindIndex) { [weak self, weak bar = findReplaceBar] count in
+                guard count > 0 else { NSSound.beep(); bar?.setStatus("Not found"); return }
+                let cur = (self?.previewFindIndex ?? 0)
+                bar?.setStatus("\(cur + 1) of \(count)")
+            }
+            return true
+        }
         let text = textView.string
         let matches = TextSearch.matches(of: query, in: text)
         guard !matches.isEmpty else {
@@ -1252,15 +1303,8 @@ public final class EditorViewController: NSViewController {
             target = matches.last(where: { NSMaxRange($0) <= selection.location }) ?? matches[matches.count - 1]
         }
         textView.setSelectedRange(target)
-        if isShowingPreview {
-            // The editor is hidden behind the preview; scrolling it does nothing the
-            // user can see. Move the PREVIEW to the match instead. (Selection is still
-            // set on the editor so toggling back lands there.)
-            scrollPreviewToSourceRange(target)
-        } else {
-            textView.scrollRangeToVisible(target)
-            textView.showFindIndicator(for: target)
-        }
+        textView.scrollRangeToVisible(target)
+        textView.showFindIndicator(for: target)
         updateMatchStatus(for: query)
         return true
     }
@@ -1320,6 +1364,21 @@ public final class EditorViewController: NSViewController {
     func togglePreviewForTesting() { showPreview(!isShowingPreview) }
     var previewWebViewForTesting: WKWebView? { previewWebView }
     func refreshPreviewForTesting() { renderPreview() }
+    /// Test hook: run a find in the preview (highlight all + active, scroll) and
+    /// report the match count via the completion.
+    func runPreviewFindForTesting(_ query: SearchQuery, moveTo index: Int,
+                                  completion: @escaping (Int) -> Void) {
+        previewFindIndex = index
+        runPreviewFind(query, moveTo: index, completion: completion)
+    }
+    /// Test hook: read how many ranges the given highlight registry currently holds
+    /// ("all" or "current"), so a test can assert the DOM was actually highlighted.
+    func previewHighlightCountForTesting(_ name: String, completion: @escaping (Int) -> Void) {
+        guard let wv = previewWebView else { completion(-1); return }
+        wv.evaluateJavaScript("(function(){var h=CSS.highlights.get('\(name)');return h?h.size:0;})();") { r, _ in
+            completion((r as? NSNumber)?.intValue ?? -1)
+        }
+    }
 
     private func updateMatchStatus(for query: SearchQuery) {
         guard let bar = findReplaceBar else { return }
@@ -1328,7 +1387,22 @@ public final class EditorViewController: NSViewController {
             _ = error
             return
         }
-        guard !query.term.isEmpty else { bar.setStatus(""); return }
+        guard !query.term.isEmpty else {
+            bar.setStatus("")
+            if isShowingPreview { clearPreviewFind() }
+            return
+        }
+        if isShowingPreview {
+            // In the preview the user searches the RENDERED text, which differs from
+            // the source (markdown markers like #, **, [] aren't rendered), so the
+            // DOM match count is the truthful one. Highlighting + count come from the
+            // find engine; a live query change restarts at the first match.
+            previewFindIndex = 0
+            runPreviewFind(query, moveTo: 0) { [weak bar] count in
+                bar?.setStatus(count == 0 ? "Not found" : "\(count) match\(count == 1 ? "" : "es")")
+            }
+            return
+        }
         let count = TextSearch.matches(of: query, in: textView.string).count
         bar.setStatus(count == 0 ? "Not found" : "\(count) match\(count == 1 ? "" : "es")")
     }
@@ -1347,9 +1421,15 @@ extension EditorViewController: WKNavigationDelegate {
     /// preview on their own — this app-injected handler restores that behavior.
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         webView.evaluateJavaScript(PreviewHTMLTemplate.scrollKeyHandlerJS)
+        webView.evaluateJavaScript(PreviewHTMLTemplate.findEngineJS)
         // A full shell load recreates <body>, dropping any prior CSS zoom — restore
         // the current text-size zoom so it persists across re-renders and reloads.
         applyPreviewZoom()
+        // A re-render drops any prior find highlights; re-apply the active search so
+        // matches stay lit as the user edits with the find bar open.
+        if let bar = findReplaceBar, !bar.isHidden, !bar.query.term.isEmpty {
+            runPreviewFind(bar.query, moveTo: previewFindIndex)
+        }
     }
 
     /// Allow only the in-app HTML load; open clicked web/mail links in the default

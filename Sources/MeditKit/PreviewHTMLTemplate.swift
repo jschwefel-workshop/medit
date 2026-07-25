@@ -94,6 +94,18 @@ public enum PreviewHTMLTemplate {
           text-align: center;
         }
         thead th code, thead th { white-space: nowrap; }
+
+        /* Find-in-preview highlights (CSS Custom Highlight API). "all" tints every
+           match; "current" is the active match ⌘G lands on — stronger, so it stands
+           out from the rest. Both are theme-aware. */
+        ::highlight(medit-find-all) {
+          background-color: \(isDark ? "rgba(255, 214, 0, 0.28)" : "rgba(255, 214, 0, 0.45)");
+          color: \(isDark ? "#ffffff" : "#1a1a1a");
+        }
+        ::highlight(medit-find-current) {
+          background-color: \(isDark ? "#c77400" : "#ff9a1f");
+          color: #000000;
+        }
         """
 
         return """
@@ -140,4 +152,110 @@ public enum PreviewHTMLTemplate {
       }, false);
     })();
     """
+
+    /// App-injected find-in-preview engine (run once per full shell load, like
+    /// `scrollKeyHandlerJS`). Installs `window.__meditFind(term, caseSensitive,
+    /// isRegex, current)` and `window.__meditClearFind()`, both driven from the app.
+    ///
+    /// Highlighting uses the **CSS Custom Highlight API** (`CSS.highlights` +
+    /// `::highlight()`), which marks live DOM `Range`s WITHOUT mutating the document —
+    /// so it cannot corrupt the rendered markup and it survives the preview's
+    /// incremental `innerHTML` updates (the app just re-runs the find after a
+    /// re-render). It walks visible text nodes only (skipping our own UI and
+    /// non-rendered nodes), registers every match under `medit-find-all`, the active
+    /// one under `medit-find-current`, scrolls the active match into view, and returns
+    /// `{count, current}` (current is -1 when there are no matches).
+    public static let findEngineJS = #"""
+    (function () {
+      if (window.__meditFind) { return; }
+
+      function walkTextNodes(root) {
+        var nodes = [];
+        var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+          acceptNode: function (n) {
+            if (!n.nodeValue) { return NodeFilter.FILTER_REJECT; }
+            var p = n.parentNode;
+            // Skip non-rendered text (script/style) — the preview has none, but be safe.
+            while (p) {
+              var tag = p.nodeName;
+              if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') {
+                return NodeFilter.FILTER_REJECT;
+              }
+              p = p.parentNode;
+            }
+            return NodeFilter.FILTER_ACCEPT;
+          }
+        });
+        var node;
+        while ((node = walker.nextNode())) { nodes.push(node); }
+        return nodes;
+      }
+
+      function buildMatcher(term, caseSensitive, isRegex) {
+        if (!term) { return null; }
+        try {
+          if (isRegex) {
+            return new RegExp(term, caseSensitive ? 'g' : 'gi');
+          }
+          var escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          return new RegExp(escaped, caseSensitive ? 'g' : 'gi');
+        } catch (e) {
+          return null;   // invalid regex — no matches, no throw
+        }
+      }
+
+      window.__meditClearFind = function () {
+        if (window.CSS && CSS.highlights) {
+          CSS.highlights.delete('medit-find-all');
+          CSS.highlights.delete('medit-find-current');
+        }
+      };
+
+      window.__meditFind = function (term, caseSensitive, isRegex, current) {
+        window.__meditClearFind();
+        if (!window.CSS || !CSS.highlights || typeof Highlight === 'undefined') {
+          return { count: 0, current: -1 };   // API unavailable — degrade to no-op
+        }
+        var re = buildMatcher(term, caseSensitive, isRegex);
+        if (!re) { return { count: 0, current: -1 }; }
+
+        var ranges = [];
+        var nodes = walkTextNodes(document.body);
+        for (var i = 0; i < nodes.length; i++) {
+          var node = nodes[i];
+          var text = node.nodeValue;
+          re.lastIndex = 0;
+          var m;
+          while ((m = re.exec(text)) !== null) {
+            if (m[0].length === 0) { re.lastIndex++; continue; }  // zero-width guard
+            var r = document.createRange();
+            r.setStart(node, m.index);
+            r.setEnd(node, m.index + m[0].length);
+            ranges.push(r);
+          }
+        }
+
+        var count = ranges.length;
+        if (count === 0) { return { count: 0, current: -1 }; }
+
+        var idx = ((current % count) + count) % count;   // wrap + tolerate negatives
+        var allHi = new Highlight();
+        for (var j = 0; j < ranges.length; j++) {
+          if (j !== idx) { allHi.add(ranges[j]); }
+        }
+        CSS.highlights.set('medit-find-all', allHi);
+        var curHi = new Highlight();
+        curHi.add(ranges[idx]);
+        CSS.highlights.set('medit-find-current', curHi);
+
+        // Scroll the active match into view (centered-ish).
+        var rect = ranges[idx].getBoundingClientRect();
+        if (rect) {
+          var target = window.scrollY + rect.top - (window.innerHeight / 2);
+          window.scrollTo(0, Math.max(0, target));
+        }
+        return { count: count, current: idx };
+      };
+    })();
+    """#
 }
