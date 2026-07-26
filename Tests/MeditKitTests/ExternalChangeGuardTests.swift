@@ -64,4 +64,52 @@ final class ExternalChangeGuardTests: XCTestCase {
         XCTAssertFalse(doc.isGenuineExternalChangeForTesting(url: tempURL),
                        "the same change must not be reported again")
     }
+
+    // MARK: Save through the real NSDocument path (the banner-on-save bug)
+
+    /// The reported bug: editing then saving popped "This file has changed on disk."
+    /// The prior tests wrote bytes DIRECTLY to disk and set originalData to match, so
+    /// they never exercised a real save — where data(ofType:) transforms the bytes
+    /// (whitespace strip / line-ending normalize) while originalData stayed the old
+    /// loaded bytes, so the guard saw new-on-disk ≠ old-baseline = "external change".
+    /// A real save must refresh the baseline so it is NOT seen as an external change.
+    func testEditThenRealSaveIsNotGenuineChange() throws {
+        let doc = try makeLoadedDoc(Data("hello\n".utf8))
+        doc.setTextForTesting("hello world, edited in medit\n")
+        try doc.write(to: tempURL, ofType: "public.plain-text",
+                      for: .saveOperation, originalContentsURL: tempURL)
+        XCTAssertFalse(doc.isGenuineExternalChangeForTesting(url: tempURL),
+                       "medit's own save must never be reported as an external change")
+    }
+
+    /// The save must adopt the exact ON-DISK bytes as the new baseline — including
+    /// the whitespace/line-ending transform data(ofType:) applies — so even a save
+    /// that rewrites the content differently from the in-memory text stays quiet.
+    func testSaveWithTrailingWhitespaceStripStillNotGenuine() throws {
+        Preferences.shared.stripTrailingWhitespaceOnSave = true
+        defer { Preferences.shared.stripTrailingWhitespaceOnSave = false }
+        let doc = try makeLoadedDoc(Data("hello\n".utf8))
+        doc.setTextForTesting("trailing spaces here   \nand more   ")  // no final newline
+        try doc.write(to: tempURL, ofType: "public.plain-text",
+                      for: .saveOperation, originalContentsURL: tempURL)
+        // data(ofType:) stripped the spaces + added a final newline; the baseline
+        // must match what actually landed on disk, not the pre-transform text.
+        XCTAssertFalse(doc.isGenuineExternalChangeForTesting(url: tempURL),
+                       "a whitespace-transforming save must still not look external")
+    }
+
+    /// The fix must NOT blind the guard: a genuine outside edit AFTER a save must
+    /// still be caught.
+    func testExternalEditAfterSaveStillGenuine() throws {
+        let doc = try makeLoadedDoc(Data("hello\n".utf8))
+        doc.setTextForTesting("saved content\n")
+        try doc.write(to: tempURL, ofType: "public.plain-text",
+                      for: .saveOperation, originalContentsURL: tempURL)
+        XCTAssertFalse(doc.isGenuineExternalChangeForTesting(url: tempURL),
+                       "precondition: the save itself is quiet")
+        // Now something else changes the file on disk.
+        try Data("changed by another program\n".utf8).write(to: tempURL)
+        XCTAssertTrue(doc.isGenuineExternalChangeForTesting(url: tempURL),
+                      "a real external edit after a save must still be detected")
+    }
 }
