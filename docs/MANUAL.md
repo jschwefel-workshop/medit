@@ -2,7 +2,7 @@
 
 **A native macOS text editor — a clean-room AppKit reimplementation of the gedit
 experience.** This manual covers every feature, preference, and keyboard shortcut
-in medit **v2.8.0**. For a quick highlights tour, see the [README](../README.md).
+in medit **v2.9.3**. For a quick highlights tour, see the [README](../README.md).
 
 > **About the screenshots:** images in this manual are marked with
 > `<!-- SCREENSHOT: … -->` placeholders and `![](images/…)` references. They are
@@ -221,9 +221,12 @@ medit provides its **own** find bar (Apple's built-in bar can't expose regex in 
 UI).
 
 - **Find** (⌘F) — opens the find bar. Type to search; the **match count** updates
-  live.
+  live. In the **rendered Markdown preview**, every match is highlighted in place —
+  all matches tinted, the current one shown in a stronger colour — and the bar reports
+  the current position as *N of M* (see [§10 Markdown](#10-markdown)).
 - **Find & Replace** (⌥⌘F) — adds the replacement row and a **Replace** / **All**.
-- **Find Next / Previous** — ⌘G / ⇧⌘G.
+- **Find Next / Previous** — ⌘G / ⇧⌘G. In the preview, these step through the
+  highlighted matches and scroll the current one into view.
 - **Jump to Selection** (⌘J) — scrolls the current selection into the center of the
   visible area without changing it.
 
@@ -332,7 +335,8 @@ When block mode is active, a blue **BLK** pill appears in the status bar (next t
 
 - **Show Markdown Preview** (⇧⌘V) — toggles the rendered view for the current
   Markdown document. It supports full **GitHub-Flavored Markdown**, including
-  tables, fenced code blocks, headings, and blockquotes. The preview is rendered
+  tables, fenced code blocks, headings, blockquotes, and task lists (`- [ ]` /
+  `- [x]`, rendered as checkboxes inline with their text). The preview is rendered
   in a **WKWebView** (HTML + CSS, like most Markdown editors) — this means text
   selection, copy, and scrolling in the preview behave like a browser, and only
   `http(s)://` and `mailto:` links open externally (in-page anchors are handled
@@ -345,6 +349,11 @@ When block mode is active, a blue **BLK** pill appears in the status bar (next t
   files straight into the preview instead of the editor.
 - **Auto-refresh preview** (Settings) — keep the preview current as you edit or as
   the file changes on disk.
+- **Find in the preview** — **Find** (⌘F) works in the rendered view too: it
+  highlights every match in place (all matches tinted, the current one stronger),
+  scrolls the current match into view, and reports *N of M* in the bar. **⌘G / ⇧⌘G**
+  step through the matches. Because you are searching the *rendered* text, the counts
+  reflect what you see (Markdown markers such as `#` or `**` are not part of it).
 
 **Printing** a Markdown document is a separate, natively-drawn path (see
 [§16 Printing](#16-printing)) — it does not use the web view, and its custom-drawn

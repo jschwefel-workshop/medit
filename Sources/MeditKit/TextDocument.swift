@@ -35,6 +35,13 @@ public final class TextDocument: NSDocument {
     /// The original file bytes from the last read, for Reinterpret.
     public private(set) var originalData: Data?
 
+    /// The exact bytes produced by the most recent `data(ofType:)`, stashed so that
+    /// after a SUCCESSFUL save we can adopt them as the new `originalData` baseline.
+    /// Without this, our own save (which strips whitespace / normalizes line endings,
+    /// so the on-disk bytes differ from what we loaded) trips the external-change
+    /// guard and pops the "This file has changed on disk" banner on every save.
+    private var lastWrittenData: Data?
+
     /// The file's modification date when we last read or wrote it. Used to ignore
     /// spurious file-presenter callbacks (including our own I/O) and only react to
     /// a genuine on-disk change.
@@ -132,7 +139,30 @@ public final class TextDocument: NSDocument {
             outText = TextHygiene.cleaned(outText, stripTrailing: true, ensureFinalNewline: true)
         }
         outText = LineEndings.normalize(outText, to: lineEnding)
-        return TextEncodingDetector.encode(outText, as: fileEncoding, includeBOM: writesBOM)
+        let bytes = TextEncodingDetector.encode(outText, as: fileEncoding, includeBOM: writesBOM)
+        // Stash the exact bytes we're about to write so a successful save can adopt
+        // them as the new external-change baseline (see write(to:...) below).
+        lastWrittenData = bytes
+        return bytes
+    }
+
+    /// After a successful save, the bytes we just wrote ARE the file — adopt them as
+    /// the external-change baseline and refresh the recorded modification date, so
+    /// the file-presenter callback our own write triggers isn't mistaken for an
+    /// outside edit (which popped the "This file has changed on disk" banner on
+    /// every save). `super.write` calls `data(ofType:)`, which stashes the bytes in
+    /// `lastWrittenData`; we commit them only once the write itself has succeeded.
+    public override func write(to url: URL, ofType typeName: String,
+                              for saveOperation: NSDocument.SaveOperationType,
+                              originalContentsURL absoluteOriginalContentsURL: URL?) throws {
+        try super.write(to: url, ofType: typeName, for: saveOperation,
+                        originalContentsURL: absoluteOriginalContentsURL)
+        if let written = lastWrittenData {
+            originalData = written
+        }
+        // Read the on-disk date AFTER the write so it reflects the saved file.
+        lastKnownModificationDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?
+            .contentModificationDate ?? currentFileModificationDate()
     }
 
     // MARK: Editor <-> model sync
